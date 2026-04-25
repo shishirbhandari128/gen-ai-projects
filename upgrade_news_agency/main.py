@@ -1,4 +1,9 @@
 import uuid
+import time
+import json
+import os
+import sys
+import subprocess
 import streamlit as st
 from dotenv import load_dotenv
 
@@ -118,6 +123,8 @@ if "thread_id" not in st.session_state:
 
 if "threads_cache" not in st.session_state:
     st.session_state.threads_cache = {}
+if "active_run" not in st.session_state:
+    st.session_state.active_run = None
 
 def switch_thread(thread_id: str):
     """Save current chat to cache, load the selected thread."""
@@ -314,57 +321,113 @@ for msg in st.session_state.messages:
         else:
             render_result(msg)
 
-if topic := st.chat_input("Enter a news topic…"):
+active_run = st.session_state.active_run
+is_running = bool(active_run and active_run.get("process") and active_run["process"].poll() is None)
 
+topic = st.chat_input("Enter a news topic…", disabled=is_running)
+if topic and not is_running:
     is_first_message = len(st.session_state.messages) == 0
 
     st.session_state.messages.append({"role": "user", "content": topic})
     with st.chat_message("user"):
         st.markdown(f"**{topic}**")
 
-    init_state: NewsState = {
-        "topic": topic.strip(),
-        "plan": None,
-        "research_queries": None,
-        "required_sections": None,
-        "output_format": None,
-        "research_notes": None,
-        "extracted_claims": None,
-        "draft": None,
-        "fact_report": None,
-        "revision_count": 0,
-        "edited": None,
-        "final": None,
-        "memory_context": None,
-        "execution_log": [],
-        "status": None,
+    run_id = str(uuid.uuid4())
+    out_file = os.path.join(os.path.dirname(__file__), f".run_{run_id}.jsonl")
+    runner_file = os.path.join(os.path.dirname(__file__), "run_job.py")
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            runner_file,
+            "--topic", topic,
+            "--thread-id", st.session_state.thread_id,
+            "--out", out_file,
+        ],
+        cwd=os.path.dirname(__file__),
+    )
+
+    st.session_state.active_run = {
+        "topic": topic,
+        "thread_id": st.session_state.thread_id,
+        "is_first_message": is_first_message,
+        "run_id": run_id,
+        "out_file": out_file,
+        "offset": 0,
+        "process": proc,
+        "latest_node": "",
+        "latest_state": None,
         "error": None,
+        "processed": False,
     }
-
-    run_config = {"configurable": {"thread_id": st.session_state.thread_id}}
-
-    status_placeholder = st.empty()
-
-    with st.spinner("Running newsroom pipeline…"):
-        final_state = None
-        for step_output in graph.stream(init_state, config=run_config):
-            for node_name, node_state in step_output.items():
-                with status_placeholder.container():
-                    render_pipeline(node_name)
-                    st.caption(f"⏳ Running **{node_name.replace('_', ' ')}**…")
-                final_state = node_state
-
-    status_placeholder.empty()
-    render_pipeline("publisher")
-
-    with st.chat_message("assistant"):
-        render_result(final_state)
-
-    st.session_state.messages.append({"role": "assistant", **final_state})
-
-    if is_first_message:
-        register_thread(st.session_state.thread_id, topic.strip())
-        
-        st.session_state.threads_cache[st.session_state.thread_id] = st.session_state.messages
-
     st.rerun()
+
+active_run = st.session_state.active_run
+if active_run and not active_run.get("processed"):
+    out_file = active_run.get("out_file")
+    if out_file and os.path.exists(out_file):
+        with open(out_file, "r", encoding="utf-8") as f:
+            f.seek(active_run.get("offset", 0))
+            for line in f:
+                raw = line.strip()
+                if not raw:
+                    continue
+                try:
+                    event = json.loads(raw)
+                except Exception:
+                    continue
+                event_type = event.get("type")
+                if event_type == "step":
+                    active_run["latest_node"] = event.get("node", "")
+                    active_run["latest_state"] = event.get("state")
+                elif event_type == "done":
+                    active_run["latest_state"] = event.get("final_state")
+                elif event_type == "error":
+                    active_run["error"] = event.get("message", "Unknown error")
+            active_run["offset"] = f.tell()
+
+    process = active_run.get("process")
+    process_done = (process.poll() is not None) if process else True
+
+    current_node = active_run.get("latest_node") or "planner"
+    render_pipeline(current_node)
+    st.caption(f"⏳ Running **{current_node.replace('_', ' ')}**…")
+
+    if not process_done and st.button("⏹ Stop", use_container_width=True):
+        try:
+            process.terminate()
+            process.wait(timeout=1.5)
+        except Exception:
+            try:
+                process.kill()
+            except Exception:
+                pass
+        st.session_state.active_run = None
+        st.info("Generation stopped immediately. You can enter a new query now.")
+        st.rerun()
+
+    if not process_done:
+        time.sleep(0.8)
+        st.rerun()
+
+    if process_done:
+        if active_run.get("error"):
+            st.error(f"Newsroom failed: {active_run['error']}")
+        else:
+            final_state = active_run.get("latest_state")
+            if final_state:
+                with st.chat_message("assistant"):
+                    render_result(final_state)
+                st.session_state.messages.append({"role": "assistant", **final_state})
+
+                if active_run.get("is_first_message"):
+                    register_thread(st.session_state.thread_id, active_run["topic"].strip())
+                    st.session_state.threads_cache[st.session_state.thread_id] = st.session_state.messages
+
+        active_run["processed"] = True
+        try:
+            if out_file and os.path.exists(out_file):
+                os.remove(out_file)
+        except Exception:
+            pass
+        st.session_state.active_run = None
+        st.rerun()

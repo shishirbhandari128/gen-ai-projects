@@ -13,7 +13,6 @@ load_dotenv()
 _tavily = TavilyClient(api_key=os.getenv("TAVILY_API_KEY"))
 _ddg = DuckDuckGoSearchResults(max_results=6, output_format="list")
 
-
 def search(query: str, max_results: int = 6) -> list:
     """Search using Tavily with DuckDuckGo fallback."""
     try:
@@ -37,7 +36,6 @@ def search(query: str, max_results: int = 6) -> list:
         except Exception:
             return []
 
-
 ddg = type("DDGCompat", (), {"invoke": staticmethod(lambda q: search(q))})()
 
 _NUMBEO_ITEMS = {
@@ -60,26 +58,34 @@ def get_city_costs(destination: str) -> dict:
     no API key required.
     """
     city_slug = destination.strip().replace(" ", "-").title()
-    url = f"https://www.numbeo.com/cost-of-living/in/{city_slug}"
+
+    city_url = f"https://www.numbeo.com/cost-of-living/in/{city_slug}"
+    country_url = f"https://www.numbeo.com/cost-of-living/country_result.jsp?country={destination.title()}"
+
     headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/120.0.0.0 Safari/537.36"
-        )
+        "User-Agent": "Mozilla/5.0"
     }
 
-    try:
-        resp = requests.get(url, headers=headers, timeout=10)
-        resp.raise_for_status()
-    except Exception:
-        return {}
+    def fetch_table(url):
+        try:
+            resp = requests.get(url, headers=headers, timeout=10)
+            resp.raise_for_status()
+        except Exception:
+            return None
 
-    soup = BeautifulSoup(resp.text, "html.parser")
-    table = soup.find("table", {"class": "data_wide_table"})
+        soup = BeautifulSoup(resp.text, "html.parser")
+        return soup.find("table", {"class": "data_wide_table"})
+
+    table = fetch_table(city_url)
+
+    if not table:
+        table = fetch_table(country_url)
+        url = country_url
+    else:
+        url = city_url
+
     if not table:
         return {}
-
     prices: dict[str, str] = {}
     currency_symbol = ""
 
@@ -100,7 +106,6 @@ def get_city_costs(destination: str) -> dict:
     if not prices:
         return {}
 
-    # Map to our travel budget categories
     def find(keywords: list[str]) -> str:
         for key in keywords:
             for name, val in prices.items():
@@ -128,7 +133,6 @@ def get_city_costs(destination: str) -> dict:
 
     return result
 
-
 def format_cost_context(costs: dict) -> str:
     """
     Turn the get_city_costs() result into a prompt-friendly string
@@ -149,7 +153,6 @@ def format_cost_context(costs: dict) -> str:
         f"Data URL: {costs.get('url', '')}",
     ]
     return "\n".join(lines)
-
 
 checkpointer = MemorySaver()
 store        = InMemoryStore()
@@ -172,15 +175,12 @@ def get_travel_prefs() -> dict:
     item = store.get(_PREF_NS, "travel_style")
     return item.value if item else {}
 
-
 def save_travel_prefs(prefs: dict):
     store.put(_PREF_NS, "travel_style", prefs)
-
 
 def get_past_destinations() -> list:
     items = store.search(_TRIPS_NS)
     return [item.value for item in items]
-
 
 def record_trip(destination: str, days: int, budget: str, final_plan: str):
     from datetime import datetime
@@ -194,7 +194,6 @@ def record_trip(destination: str, days: int, budget: str, final_plan: str):
         "timestamp":   ts,
     })
 
-
 def get_recent_trips(n: int = 3) -> list:
     items = store.search(_TRIPS_NS)
     trips = sorted(
@@ -204,7 +203,6 @@ def get_recent_trips(n: int = 3) -> list:
     )
     return trips[:n]
 
-
 def register_thread(thread_id: str, destination: str):
     from datetime import datetime
     store.put(_THREADS_NS, thread_id, {
@@ -212,7 +210,6 @@ def register_thread(thread_id: str, destination: str):
         "destination": destination,
         "timestamp":   datetime.now().isoformat(),
     })
-
 
 def get_all_threads() -> list:
     items = store.search(_THREADS_NS)
@@ -222,10 +219,8 @@ def get_all_threads() -> list:
         reverse=True,
     )
 
-
 def delete_thread(thread_id: str):
     store.delete(_THREADS_NS, thread_id)
-
 
 def record_run(destination: str, success: bool):
     from datetime import datetime
@@ -237,12 +232,10 @@ def record_run(destination: str, success: bool):
         "timestamp":   ts,
     })
 
-
 def clear_all():
     for ns in [_TRIPS_NS, _HISTORY_NS, _THREADS_NS]:
         for item in store.search(ns):
             store.delete(ns, item.key)
-
 
 def build_memory_context(destination: str) -> str:
     prefs        = get_travel_prefs()
@@ -279,3 +272,4 @@ def build_memory_context(destination: str) -> str:
             lines.append("")
 
     return "\n".join(lines)
+

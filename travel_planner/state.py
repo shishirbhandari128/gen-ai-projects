@@ -1,6 +1,5 @@
 from typing import Optional, TypedDict, List
 
-
 class DayPlan(TypedDict):
     day: int
     title: str
@@ -8,7 +7,6 @@ class DayPlan(TypedDict):
     meals: List[str]
     accommodation: str
     estimated_cost: str
-
 
 class BudgetBreakdown(TypedDict):
     accommodation: str
@@ -19,12 +17,10 @@ class BudgetBreakdown(TypedDict):
     total_estimate: str
     within_budget: bool
 
-
 class ConstraintReport(TypedDict):
     passed: bool
     issues: List[str]
     suggestions: List[str]
-
 
 class TravelState(TypedDict):
 
@@ -60,3 +56,4 @@ class TravelState(TypedDict):
 
     status: Optional[str]   
     error: Optional[str]
+

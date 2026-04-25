@@ -26,7 +26,6 @@ logger = logging.getLogger("travel")
 MAX_REBUILDS = 2
 llm = ChatOpenAI(model="gpt-4o-mini", temperature=0.4)
 
-
 def _log(state: TravelState, message: str) -> TravelState:
     logger.info(message)
     log = list(state.get("execution_log") or [])
@@ -85,7 +84,7 @@ ITINERARY_PROMPT = ChatPromptTemplate.from_messages([
      '"daily_plan": ['
      '  {{"day": 1, "title": "<Day theme>", "activities": ["<activity1>", ...], '
      '    "meals": ["Breakfast: ...", "Lunch: ...", "Dinner: ..."], '
-     '    "accommodation": "<hotel type or area>", "estimated_cost": "<$XX-XX>"}},'
+     '    "accommodation": "<specific hotel type and area>", "estimated_cost": "<$XX-XX>"}},'
      '  ...'
      '], '
      '"budget_breakdown": {{'
@@ -98,20 +97,33 @@ ITINERARY_PROMPT = ChatPromptTemplate.from_messages([
      '  "within_budget": true|false'
      '}}'
      '}}\n'
-     "RULES:\n"
-     "- Pace: {pace} — relaxed means 2-3 activities/day, moderate means 3-4, packed means 5+\n"
-     "- Budget level: {budget} — low=$30-60/day, medium=$80-150/day, high=$200+/day\n"
-     "- Match accommodation to: {accommodation_type}\n"
-     "- Include must-visit places: {must_visit}\n"
-     "- Food preferences: {food_preferences}\n"
-     "- Set within_budget=false if total exceeds the budget level.\n"
-     "IMPORTANT — USE REAL PRICE DATA BELOW if available. "
-     "These are actual current prices from Numbeo for this city. "
-     "Use them to calculate realistic per-day and total costs instead of guessing:\n"
-     "{cost_context}\n"
-     "Use the research notes and memory context to personalise the plan."),
+     "=== STRICT BUDGET RULES — YOU MUST FOLLOW THESE EXACTLY ===\n"
+     "The budget level is: {budget}\n"
+     "- low budget:    spend $30-60 per person per day. Use guesthouses, street food, local buses.\n"
+     "- medium budget: spend $80-150 per person per day. Use 3-star hotels, mix of local and mid-range restaurants.\n"
+     "- high budget:   spend $200-400 per person per day. Use 4-5 star hotels or luxury resorts, fine dining, private transport.\n"
+     "You MUST calculate the total as: daily_spend x {days} days.\n"
+     "Set within_budget=true ONLY if total_estimate is within that range. Otherwise set within_budget=false.\n\n"
+     "=== STRICT ACCOMMODATION RULES — YOU MUST FOLLOW THESE EXACTLY ===\n"
+     "The accommodation type requested is: {accommodation_type}\n"
+     "- budget:    hostels, guesthouses, cheap hotels ($10-25/night)\n"
+     "- mid-range: 3-star hotels, clean comfortable hotels ($40-80/night)\n"
+     "- luxury:    4-5 star hotels, boutique hotels, resorts ($150-400/night)\n"
+     "NEVER write 'mid-range hotel' if accommodation_type is luxury. NEVER write 'luxury' if it is budget.\n"
+     "Every day's accommodation field MUST match the accommodation_type: {accommodation_type}\n\n"
+     "=== IF THIS IS A REBUILD ===\n"
+     "Previous issues to fix: {previous_issues}\n"
+     "You MUST fix all listed issues. If budget was exceeded before, reduce costs aggressively.\n\n"
+     "=== OTHER RULES ===\n"
+     "- Pace: {pace} — relaxed=2-3 activities/day, moderate=3-4, packed=5+\n"
+     "- Must include these places: {must_visit}\n"
+     "- Food preferences: {food_preferences}\n\n"
+     "REAL PRICE DATA (use these actual prices for cost calculations if available):\n"
+     "{cost_context}\n\n"
+     "Use research notes and memory context to personalise the plan."),
     ("human",
      "Destination: {destination} | Days: {days} | Travel style: {travel_style}\n"
+     "Budget: {budget} | Accommodation: {accommodation_type}\n"
      "Research notes:\n{destination_research}\n"
      "Top attractions: {top_attractions}\n"
      "Local food: {local_food}\n"
@@ -127,35 +139,46 @@ CONSTRAINT_CHECKER_PROMPT = ChatPromptTemplate.from_messages([
      '"issues": ["<issue1>", ...], '
      '"suggestions": ["<suggestion1>", ...]'
      '}}\n'
-     "Check for:\n"
-     "1. Budget — does total_estimate fit the budget level ({budget})?\n"
-     "2. Pace — does activity density match the requested pace ({pace})?\n"
-     "3. Must-visit — are all must-visit places included: {must_visit}?\n"
+     "=== BUDGET RANGES (use these exact numbers) ===\n"
+     "- low budget:    total for {days} days should be $150-300\n"
+     "- medium budget: total for {days} days should be $400-750\n"
+     "- high budget:   total for {days} days should be $1000-2000\n"
+     "The requested budget is: {budget}\n"
+     "The itinerary total is:  {total_estimate}\n\n"
+     "=== ACCOMMODATION CHECK ===\n"
+     "Requested accommodation type: {accommodation_type}\n"
+     "Check that every day uses {accommodation_type} accommodation.\n"
+     "If any day says 'mid-range' but accommodation_type is 'luxury', that is an issue.\n\n"
+     "=== OTHER CHECKS ===\n"
+     "3. Must-visit — are all these places included: {must_visit}?\n"
      "4. Days — does the plan cover exactly {days} days?\n"
-     "5. Interests — does the plan reflect these interests: {interests}?\n"
-     "passed=false if budget is exceeded OR must-visit places are missing.\n"
-     "passed=true for minor issues — just add suggestions."),
+     "5. Pace — does activity count match {pace} (relaxed=2-3/day, moderate=3-4, packed=5+)?\n"
+     "6. Interests — does the plan reflect: {interests}?\n\n"
+     "passed=false ONLY if: budget is clearly wrong OR accommodation type is wrong OR must-visit places are missing.\n"
+     "passed=true for minor issues — just add them as suggestions.\n"
+     "Keep issues list SHORT and SPECIFIC so the builder knows exactly what to fix."),
     ("human",
-     "Budget level: {budget} | Pace: {pace} | Days: {days}\n"
+     "Budget level: {budget} | Accommodation: {accommodation_type} | Pace: {pace} | Days: {days}\n"
      "Must-visit: {must_visit}\n"
      "Interests: {interests}\n\n"
-     "Itinerary:\n{itinerary_summary}\n\n"
-     "Budget breakdown:\n{budget_breakdown}"),
+     "Itinerary summary:\n{itinerary_summary}\n\n"
+     "Budget breakdown:\n{budget_breakdown}\n"
+     "Total estimate: {total_estimate}"),
 ])
 
 REVIEWER_PROMPT = ChatPromptTemplate.from_messages([
     ("system",
      "You are a travel editor. Polish and format the itinerary into a beautiful, practical final travel plan.\n"
      "Structure the output as follows:\n\n"
-     "TRIP SUMMARY\n"
+     "🌏 TRIP SUMMARY\n"
      "Write 2-3 sentences summarising the trip.\n\n"
-     "BUDGET ESTIMATE\n"
+     "💰 BUDGET ESTIMATE\n"
      "List the budget breakdown clearly.\n\n"
-     "DAY-BY-DAY ITINERARY\n"
+     "🗓 DAY-BY-DAY ITINERARY\n"
      "For each day: bold the day title, list activities, meals, and accommodation.\n\n"
-     "FOOD & DINING HIGHLIGHTS\n"
+     "🍜 FOOD & DINING HIGHLIGHTS\n"
      "3-5 must-try foods or restaurants.\n\n"
-     "TIPS & NOTES\n"
+     "💡 TIPS & NOTES\n"
      "Practical travel tips (visa, transport, safety, best time to visit).\n\n"
      "If there are constraint checker suggestions, incorporate them naturally.\n"
      "Write in a warm, friendly tone. Return the formatted text directly — no JSON."),
@@ -168,9 +191,6 @@ REVIEWER_PROMPT = ChatPromptTemplate.from_messages([
      "Suggestions from constraint checker:\n{suggestions}\n\n"
      "Memory context:\n{memory_context}"),
 ])
-
-
-# ── Nodes ─────────────────────────────────────────────────────────────────────
 
 def planner_node(state: TravelState, config: RunnableConfig, *, store: BaseStore) -> TravelState:
     state["status"] = "planning"
@@ -216,7 +236,6 @@ def planner_node(state: TravelState, config: RunnableConfig, *, store: BaseStore
         f"budget={state['budget']} | pace={state['pace']}"
     )
     return state
-
 
 def researcher_node(state: TravelState) -> TravelState:
     state["status"] = "researching"
@@ -281,11 +300,18 @@ def researcher_node(state: TravelState) -> TravelState:
     )
     return state
 
-
 def itinerary_builder_node(state: TravelState) -> TravelState:
     state["status"] = "building"
     rebuild = state.get("rebuild_count") or 0
     state = _log(state, f"ITINERARY BUILDER creating plan (attempt {rebuild + 1})...")
+
+    previous_issues = "None — this is the first attempt."
+    if rebuild > 0:
+        prev_report = state.get("constraint_report") or {}
+        issues = prev_report.get("issues", [])
+        if issues:
+            previous_issues = "\n".join(f"- {i}" for i in issues)
+        state = _log(state, f"ITINERARY BUILDER rebuilding to fix: {previous_issues}")
 
     chain  = ITINERARY_PROMPT | llm
     output = chain.invoke({
@@ -302,6 +328,7 @@ def itinerary_builder_node(state: TravelState) -> TravelState:
         "local_food":           ", ".join(state.get("local_food") or []),
         "memory_context":       state.get("memory_context", ""),
         "cost_context":         state.get("cost_context", "No real price data available."),
+        "previous_issues":      previous_issues,
     })
 
     try:
@@ -319,14 +346,12 @@ def itinerary_builder_node(state: TravelState) -> TravelState:
     )
     return state
 
-
 def constraint_checker_node(state: TravelState) -> TravelState:
     state["status"] = "checking"
     rebuild_count = (state.get("rebuild_count") or 0) + 1
     state["rebuild_count"] = rebuild_count
     state = _log(state, f"CONSTRAINT CHECKER running (attempt {rebuild_count}/{MAX_REBUILDS})...")
 
-    # Summarise itinerary for the prompt
     daily_plan = state.get("daily_plan") or []
     itinerary_summary = "\n".join(
         f"Day {d.get('day')}: {d.get('title')} — {', '.join(d.get('activities', [])[:3])}"
@@ -341,12 +366,14 @@ def constraint_checker_node(state: TravelState) -> TravelState:
     chain  = CONSTRAINT_CHECKER_PROMPT | llm
     output = chain.invoke({
         "budget":            state.get("budget", "medium"),
+        "accommodation_type": state.get("accommodation_type", "mid-range"),
         "pace":              state.get("pace", "moderate"),
         "days":              state.get("days", 5),
         "must_visit":        ", ".join(state.get("must_visit") or []) or "none",
         "interests":         ", ".join(state.get("interests") or []) or "general",
         "itinerary_summary": itinerary_summary,
         "budget_breakdown":  budget_text,
+        "total_estimate":    budget_breakdown.get("total_estimate", "unknown"),
     })
 
     try:
@@ -363,7 +390,6 @@ def constraint_checker_node(state: TravelState) -> TravelState:
         f"Rebuild count: {rebuild_count}"
     )
     return state
-
 
 def reviewer_node(state: TravelState, config: RunnableConfig, *, store: BaseStore) -> TravelState:
     state["status"] = "reviewing"
@@ -425,3 +451,4 @@ def route_after_constraint_check(state: TravelState) -> str:
     else:
         logger.info("ROUTER → proceed to reviewer")
         return "proceed"
+
